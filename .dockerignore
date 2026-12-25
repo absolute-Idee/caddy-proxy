@@ -1,0 +1,7 @@
+.git
+.env
+turn/credentials*
+!turn/credentials.example
+*.key
+*.pem
+*.crt

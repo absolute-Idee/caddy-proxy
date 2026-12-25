@@ -14,6 +14,68 @@ services:
       - caddy_data:/data
       - caddy_config:/config
 
+  turn-cert-sync:
+    image: alpine:3.22.2
+    profiles: ["turn"]
+    container_name: turn-cert-sync
+    restart: unless-stopped
+    user: "0:0"
+    read_only: true
+    network_mode: none
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DOMAIN: ${DOMAIN:-}
+      TURN_SYNC_INTERVAL: "30"
+    entrypoint: ["/bin/sh", "/opt/turn/cert-sync.sh"]
+    volumes:
+      - ./turn/lib.sh:/opt/turn/lib.sh:ro
+      - ./turn/cert-sync.sh:/opt/turn/cert-sync.sh:ro
+      - caddy_data:/data:ro
+      - turn_certs:/certs
+
+  turn:
+    image: coturn/coturn:4.19.2-r0
+    profiles: ["turn"]
+    container_name: turn
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    cap_add:
+      # The upstream coturn binary needs this file-capability in its bounding set.
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    depends_on:
+      turn-cert-sync:
+        condition: service_started
+    environment:
+      DOMAIN: ${DOMAIN:-}
+      TURN_PUBLIC_IP: ${TURN_PUBLIC_IP:-}
+    entrypoint: ["/bin/sh", "/opt/turn/entrypoint.sh"]
+    tmpfs:
+      - /run/turn:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=65534,gid=65534
+    volumes:
+      - ./turn/lib.sh:/opt/turn/lib.sh:ro
+      - ./turn/entrypoint.sh:/opt/turn/entrypoint.sh:ro
+      - type: bind
+        source: ./turn/credentials
+        target: /run/secrets/turn_credentials
+        read_only: true
+        bind:
+          create_host_path: false
+      - turn_certs:/certs:ro
+    ports:
+      - "5349:5349/tcp"
+      - "49160-49260:49160-49260/udp"
+
 volumes:
   caddy_data:
   caddy_config:
+  turn_certs:

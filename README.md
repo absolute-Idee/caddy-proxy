@@ -19,8 +19,9 @@ Probe / visitor     --TLS 443, GET or CONNECT without auth----> Caddy --> file_s
 | `Dockerfile` | Builds Caddy with `forwardproxy@naive` via xcaddy |
 | `docker-compose.yml` | Runs the container, ports 80 and 443/tcp, persistent cert volumes |
 | `Caddyfile` | Proxy + static site config, values come from `.env` |
-| `.env.example` | Template for domain, email, credentials, probe domain |
+| `.env.example` | Template for domain, email, credentials, probe domain, optional TURN public IPv4 |
 | `site/` | The fake website. Edit freely; it's mounted read-only. |
+| `turn/` | Optional coturn TLS/UDP relay profile, certificate sync helper, docs |
 
 ## Deploy
 
@@ -75,6 +76,16 @@ Updating the site doesn't need a restart. Changes to `Caddyfile` or `.env` need 
 2. Use **pattern** mode and add only the sites you need through the proxy, rather than "proxy everything". Normal browsing volume to the VPS looks less unusual. Add any work or internal domains as direct.
 3. **Chrome:** after enabling the proxy, open `http://PROBE_DOMAIN` once. That's the only URL that answers with `407`, which makes the browser send your credentials. They're cached until the browser restarts, so repeat after a restart.
    **Firefox:** FoxyProxy usually sends the credentials up front. If proxied sites don't load, do the same probe-domain step.
+
+## Optional TURN relay
+
+A separate opt-in `turn` Compose profile can run coturn on the same VPS for
+WebRTC TURN over TLS (TCP `5349`, UDP relay `49160-49260`). It does not change
+Caddy or use the proxy credentials. The base `docker compose up -d` ignores it
+until enabled. See [turn/README.md](turn/README.md) for prerequisites, the
+separate gitignored `turn/credentials` file, firewall/cloud rules (including
+the Docker/UFW caveat), certificate renewal, rollback, and Firefox `about:webrtc`
+verification.
 
 ## Known limits
 
