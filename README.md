@@ -85,7 +85,9 @@ Caddy or use the proxy credentials. The base `docker compose up -d` ignores it
 until enabled. See [turn/README.md](turn/README.md) for prerequisites, the
 separate gitignored `turn/credentials` file, firewall/cloud rules (including
 the Docker/UFW caveat), certificate renewal, rollback, and Firefox `about:webrtc`
-verification.
+verification. For a separate VPS with no Caddy, using certbot HTTP-01 instead,
+see [turn/standalone/README.md](turn/standalone/README.md); both modes are
+independent.
 
 ## Known limits
 

@@ -2,3 +2,5 @@
 .DS_Store
 turn/credentials*
 !turn/credentials.example
+turn/standalone/.env
+turn/standalone/credentials*

@@ -7,6 +7,10 @@ does not use Caddy's `forward_proxy` credentials or expose them to coturn.
 The base `docker compose up -d` still starts only Caddy. Nothing here runs until
 the `turn` profile is enabled and its credentials file is created.
 
+For a separate Linux VPS without Caddy, using certbot HTTP-01 and its own
+Compose project, see [standalone/README.md](standalone/README.md). The two
+modes are independent and do not share `.env` or proxy credentials.
+
 ## Prerequisites
 
 - The base Caddy stack is running and has issued a certificate for `DOMAIN` in

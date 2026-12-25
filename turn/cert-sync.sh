@@ -9,6 +9,11 @@ DOMAIN=${DOMAIN:-}
 validate_domain "$DOMAIN"
 
 INTERVAL=${TURN_SYNC_INTERVAL:-30}
+CERT_SOURCE=${TURN_CERT_SOURCE:-caddy}
+case "$CERT_SOURCE" in
+  caddy|letsencrypt) ;;
+  *) fail "unsupported TURN_CERT_SOURCE" ;;
+esac
 CERT_ROOT=/data/caddy/certificates
 OUT=/certs
 TURN_GID=65534
@@ -56,7 +61,9 @@ set_link() {
   mv -fT "$_tmp" "$_link"
 }
 
-[ -d "$CERT_ROOT" ] || echo "turn-cert-sync: waiting for $CERT_ROOT"
+if [ "$CERT_SOURCE" = "caddy" ] && [ ! -d "$CERT_ROOT" ]; then
+  echo "turn-cert-sync: waiting for $CERT_ROOT"
+fi
 [ -d "$OUT" ] || fail "$OUT volume is missing"
 
 while :; do
@@ -64,19 +71,28 @@ while :; do
 
   pair_crt=
   pair_key=
-  best_mtime=-1
-  for crt in "$CERT_ROOT"/*/"$DOMAIN/$DOMAIN.crt"; do
-    [ -f "$crt" ] || continue
-    key=${crt%.crt}.key
-    [ -f "$key" ] || continue
-    [ -s "$crt" ] && [ -s "$key" ] || continue
-    mtime=$(stat -c '%Y' "$crt" 2>/dev/null || echo 0)
-    if [ "$mtime" -gt "$best_mtime" ]; then
-      pair_crt=$crt
-      pair_key=$key
-      best_mtime=$mtime
+  if [ "$CERT_SOURCE" = "letsencrypt" ]; then
+    live_crt="/data/live/$DOMAIN/fullchain.pem"
+    live_key="/data/live/$DOMAIN/privkey.pem"
+    if [ -f "$live_crt" ] && [ -f "$live_key" ] && [ -s "$live_crt" ] && [ -s "$live_key" ]; then
+      pair_crt=$live_crt
+      pair_key=$live_key
     fi
-  done
+  else
+    best_mtime=-1
+    for crt in "$CERT_ROOT"/*/"$DOMAIN/$DOMAIN.crt"; do
+      [ -f "$crt" ] || continue
+      key=${crt%.crt}.key
+      [ -f "$key" ] || continue
+      [ -s "$crt" ] && [ -s "$key" ] || continue
+      mtime=$(stat -c '%Y' "$crt" 2>/dev/null || echo 0)
+      if [ "$mtime" -gt "$best_mtime" ]; then
+        pair_crt=$crt
+        pair_key=$key
+        best_mtime=$mtime
+      fi
+    done
+  fi
 
   active=$(readlink "$OUT/current" 2>/dev/null || true)
   if [ -z "$pair_crt" ]; then
