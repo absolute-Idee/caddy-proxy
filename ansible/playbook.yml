@@ -1,0 +1,323 @@
+- name: Expose Caddy as an HTTPS proxy with optional UDP TURN
+  hosts: proxy
+  become: true
+  vars:
+    repo_root: "{{ playbook_dir | dirname }}"
+    caddy_project_dir: /opt/caddy-proxy
+    turn_dir: /opt/turn
+    turn_src_dir: "{{ repo_root }}/turn"
+  tasks:
+    - name: Validate required Caddy proxy settings
+      ansible.builtin.assert:
+        that:
+          - proxy_domain is defined
+          - proxy_domain is string
+          - proxy_domain | length > 0
+          - proxy_domain | length <= 253
+          - proxy_domain is match('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$')
+          - proxy_domain is search('[a-z]')
+          - proxy_domain not in ['example.com', 'example.org', 'example.net']
+          - not (proxy_domain is match('.*[.](example|localhost|test|invalid)$'))
+          - not (proxy_domain is match('.*[.](example[.]com|example[.]org|example[.]net)$'))
+          - not (proxy_domain is search('change-me|placeholder'))
+          - proxy_user is defined
+          - proxy_user is string
+          - proxy_user is match('^[A-Za-z0-9._-]{3,64}$')
+          - proxy_user | lower not in ['change-me', 'changeme', 'example', 'example-user', 'user', 'test', 'admin', 'proxy', 'proxyuser', 'placeholder', 'your-user', 'replace-me']
+          - proxy_password is defined
+          - proxy_password is string
+          - proxy_password is match('^[A-Za-z0-9._+=?@%!~-]{12,128}$')
+          - not (proxy_password | lower is search('change-me|changeme|placeholder|example|password|passw0rd|secret|replace-me|replace_me|replace[_-]?with|your-password'))
+          - probe_domain is defined
+          - probe_domain is string
+          - probe_domain is match('^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?[.]localhost$')
+          - probe_domain not in ['change-me.localhost', 'example.localhost', 'probe.localhost', 'test.localhost']
+          - not (probe_domain is search('change-me|placeholder|example'))
+          - acme_email is defined
+          - acme_email is string
+          - acme_email is match('^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+[.][A-Za-z]{2,}$')
+          - not (acme_email | lower is search('@(.*[.])?example[.](com|org|net)$|@(.*[.])?(localhost|test|invalid)$|[.]example$|change-me|placeholder'))
+          - not (acme_email | lower is search('^you@'))
+        fail_msg: >-
+          Set valid non-placeholder proxy_domain, proxy_user, proxy_password,
+          probe_domain (ending .localhost), and acme_email in Vault/local
+          host_vars before running. Values must use the documented safe
+          character sets and must not contain whitespace, quotes, newlines, or
+          template/Caddyfile metacharacters.
+        quiet: true
+      tags: validate
+
+    - name: Require TURN settings when TURN is enabled
+      ansible.builtin.assert:
+        that:
+          - turn_public_ip is defined
+          - turn_public_ip is string
+          - turn_public_ip | length > 0
+          - turn_user is defined
+          - turn_user is string
+          - turn_user | length > 0
+          - turn_password is defined
+          - turn_password is string
+          - turn_password | length > 0
+        fail_msg: Set turn_public_ip, turn_user and turn_password for this host when turn_enabled is true.
+        quiet: true
+      when: turn_enabled | default(false) | bool
+      tags: validate
+
+    - name: Validate TURN settings with lib.sh
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          . {{ (turn_src_dir ~ '/lib.sh') | quote }}
+          validate_domain "$DOMAIN"
+          validate_public_ipv4 "$TURN_PUBLIC_IP"
+          read_credentials
+        executable: /bin/sh
+        stdin: "{{ lookup('ansible.builtin.template', 'templates/turn-credentials.j2') }}"
+        stdin_add_newline: false
+      environment:
+        DOMAIN: "{{ proxy_domain }}"
+        TURN_PUBLIC_IP: "{{ turn_public_ip }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: turn_validation
+      failed_when: false
+      changed_when: false
+      no_log: true
+      when: turn_enabled | default(false) | bool
+      tags: validate
+
+    - name: Fail when TURN settings are invalid
+      ansible.builtin.fail:
+        msg: >-
+          {{ (turn_validation | default({}, true)).get('stderr', '').splitlines()
+             | select('match', '^turn: ') | list | first
+             | default('TURN settings are invalid; check turn_public_ip, turn_user and turn_password.', true) }}
+      when: >-
+        turn_enabled | default(false) | bool
+        and ((turn_validation.rc if turn_validation is defined else 1) | default(1)) != 0
+      tags: validate
+
+    - name: Install Docker Engine and Compose
+      ansible.builtin.script: docker-install.sh
+      args:
+        creates: /usr/bin/docker
+
+    - name: Manage UFW firewall
+      vars:
+        ufw_status_read: "{{ ufw_bin.stat.exists or not ansible_check_mode }}"
+        ufw_status_known: >-
+          {{ ufw_status_read | bool
+             and (ufw_status.rc | default(1)) == 0
+             and ('Status: active' in (ufw_status.stdout | default(''))
+                  or 'Status: inactive' in (ufw_status.stdout | default(''))) }}
+        ufw_is_active: >-
+          {{ ufw_status_known | bool
+             and 'Status: active' in (ufw_status.stdout | default('')) }}
+        ufw_is_inactive: >-
+          {{ ufw_status_known | bool
+             and 'Status: inactive' in (ufw_status.stdout | default('')) }}
+        ufw_ssh_fields: "{{ (ufw_ssh_connection.stdout | default('')).split() }}"
+        ufw_ssh_port: "{{ ufw_ssh_fields[3] if (ufw_ssh_fields | length) == 4 else '' }}"
+        ufw_ssh_ports: >-
+          {{ ([22, ufw_ssh_port | int] | unique) if ufw_is_inactive | bool
+             else ([22] if ufw_is_active | bool else []) }}
+        ufw_caddy_ports:
+          - 80/tcp
+          - 443/tcp
+        ufw_turn_ports: "{{ ['3478/udp', '49160:49179/udp'] if (turn_enabled | default(false) | bool) else [] }}"
+      block:
+        - name: Check whether ufw is installed
+          ansible.builtin.stat:
+            path: /usr/sbin/ufw
+          register: ufw_bin
+
+        - name: Ensure ufw is installed on Debian/Ubuntu
+          ansible.builtin.apt:
+            name: ufw
+            state: present
+          register: ufw_install
+          when:
+            - not ufw_bin.stat.exists
+            - ansible_facts['os_family'] | default('') == 'Debian'
+
+        - name: Fail when ufw is missing on an unsupported platform
+          ansible.builtin.fail:
+            msg: >-
+              ufw is not installed and automatic installation is only
+              supported on Debian/Ubuntu hosts. Install ufw manually or use a
+              Debian/Ubuntu host.
+          when:
+            - not ufw_bin.stat.exists
+            - ansible_facts['os_family'] | default('') != 'Debian'
+
+        - name: Read ufw status
+          ansible.builtin.command:
+            argv: [ufw, status]
+          environment:
+            LC_ALL: C
+          register: ufw_status
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          when: ufw_status_read | bool
+
+        - name: Fail when ufw status is unknown or unreadable
+          ansible.builtin.fail:
+            msg: >-
+              Refusing to change the firewall: could not determine whether
+              ufw is active or inactive (rc={{ ufw_status.rc | default('unknown') }}).
+              Inspect ufw manually on the host.
+          when:
+            - ufw_status_read | bool
+            - not (ufw_status_known | bool)
+
+        - name: Read the live SSH connection parameters
+          ansible.builtin.command:
+            argv: [printenv, SSH_CONNECTION]
+          become: false
+          register: ufw_ssh_connection
+          changed_when: false
+          failed_when: false
+          check_mode: false
+          when: ufw_is_inactive | bool
+
+        - name: Fail before enabling ufw when the SSH port is unknown
+          ansible.builtin.fail:
+            msg: >-
+              Refusing to enable ufw because the live SSH server port could
+              not be determined from the fourth field of SSH_CONNECTION.
+              Connect over SSH with SSH_CONNECTION available and retry.
+          when:
+            - ufw_is_inactive | bool
+            - >-
+              (ufw_ssh_connection.rc | default(1)) != 0
+              or (ufw_ssh_fields | length) != 4
+              or not (ufw_ssh_port is match('^[0-9]+$'))
+              or (ufw_ssh_port | int) < 1
+              or (ufw_ssh_port | int) > 65535
+
+        - name: Prepend allow rules for SSH ports before enabling ufw
+          ansible.builtin.command:
+            argv: [ufw, prepend, allow, "{{ item }}/tcp"]
+          loop: "{{ ufw_ssh_ports }}"
+          register: ufw_allow_ssh
+          changed_when: >-
+            (ufw_allow_ssh.stdout | default('')).splitlines()
+            | reject('match', '^Skipping')
+            | select('match', '^(Rule inserted|Rule added|Rules updated)')
+            | list | length > 0
+          when: ufw_is_active | bool or ufw_is_inactive | bool
+
+        - name: Allow Caddy and enabled TURN ports through ufw
+          ansible.builtin.command:
+            argv: [ufw, allow, "{{ item }}"]
+          loop: "{{ ufw_caddy_ports + ufw_turn_ports }}"
+          register: ufw_allow
+          changed_when: "'Rule added' in ufw_allow.stdout or 'Rules updated' in ufw_allow.stdout"
+          when: ufw_is_active | bool or ufw_is_inactive | bool
+
+        - name: Enable ufw
+          ansible.builtin.command:
+            argv: [ufw, --force, enable]
+          register: ufw_enable
+          changed_when: "'Firewall is active' in (ufw_enable.stdout | default(''))"
+          when: ufw_is_inactive | bool
+
+    - name: Ensure the Caddy project directory exists
+      ansible.builtin.file:
+        path: "{{ caddy_project_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+
+    - name: Copy allowlisted Caddy project assets
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/{{ item.name }}"
+        dest: "{{ caddy_project_dir }}/{{ item.name }}"
+        owner: root
+        group: root
+        mode: "{{ item.mode }}"
+      loop:
+        - { name: Caddyfile, mode: "0644" }
+        - { name: docker-compose.yml, mode: "0644" }
+      register: caddy_assets
+
+    - name: Copy the static site
+      ansible.builtin.copy:
+        src: "{{ repo_root }}/site/"
+        dest: "{{ caddy_project_dir }}/site/"
+        owner: root
+        group: root
+        mode: preserve
+
+    - name: Render Caddy environment
+      ansible.builtin.template:
+        src: templates/caddy_env.j2
+        dest: "{{ caddy_project_dir }}/.env"
+        owner: root
+        group: root
+        mode: "0600"
+      register: caddy_env
+      no_log: true
+      diff: false
+
+    - name: Start Caddy
+      ansible.builtin.command:
+        argv: "{{ ['docker', 'compose', 'up', '-d', '--pull', 'always'] + (['--force-recreate'] if (caddy_assets is changed or caddy_env is changed) else []) }}"
+      args:
+        chdir: "{{ caddy_project_dir }}"
+      when: not ansible_check_mode
+
+    - name: Manage optional TURN service
+      when: turn_enabled | default(false) | bool
+      block:
+        - name: Ensure the TURN project directory exists
+          ansible.builtin.file:
+            path: "{{ turn_dir }}"
+            state: directory
+            owner: root
+            group: root
+            mode: "0700"
+
+        - name: Copy TURN assets
+          ansible.builtin.copy:
+            src: "{{ turn_src_dir }}/{{ item.name }}"
+            dest: "{{ turn_dir }}/{{ item.name }}"
+            owner: root
+            group: root
+            mode: "{{ item.mode }}"
+          loop:
+            - { name: lib.sh, mode: "0755" }
+            - { name: entrypoint.sh, mode: "0755" }
+            - { name: docker-compose.yml, mode: "0644" }
+          register: turn_assets
+
+        - name: Render TURN environment
+          ansible.builtin.template:
+            src: templates/turn_env.j2
+            dest: "{{ turn_dir }}/.env"
+            owner: root
+            group: root
+            mode: "0600"
+          register: turn_env
+
+        - name: Render TURN credentials
+          ansible.builtin.template:
+            src: templates/turn-credentials.j2
+            dest: "{{ turn_dir }}/credentials"
+            owner: "65534"
+            group: "65534"
+            mode: "0400"
+          register: turn_credentials
+          no_log: true
+          diff: false
+
+        - name: Start TURN
+          ansible.builtin.command:
+            argv: "{{ ['docker', 'compose', 'up', '-d', '--remove-orphans'] + (['--force-recreate'] if (turn_assets is changed or turn_env is changed or turn_credentials is changed) else []) }}"
+          args:
+            chdir: "{{ turn_dir }}"
+          when: not ansible_check_mode

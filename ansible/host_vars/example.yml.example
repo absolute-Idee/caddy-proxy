@@ -1,0 +1,15 @@
+# Example only. Do not store real values in this tracked file.
+# Create per-host values encrypted:
+#   ansible-vault create ansible/host_vars/<host>.yml
+# Then edit later with: ansible-vault edit ansible/host_vars/<host>.yml
+proxy_domain: your-real-domain.net
+acme_email: you@your-real-domain.net
+proxy_user: proxy-user
+proxy_password: "REPLACE_WITH_LONG_RANDOM_PROXY_PASSWORD"
+probe_domain: REPLACE_WITH_RANDOM_HEX.localhost
+
+# Optional UDP TURN. Disabled by default; requires all three values when true.
+turn_enabled: false
+# turn_public_ip: 203.0.113.10
+# turn_user: relay-user
+# turn_password: "REPLACE_WITH_LONG_RANDOM_TURN_PASSWORD"

@@ -1,7 +1,6 @@
 services:
   caddy:
-    build: .
-    image: caddy-naive:latest
+    image: urbaevmax/caddy-proxy:latest
     container_name: caddy
     restart: unless-stopped
     env_file: .env
