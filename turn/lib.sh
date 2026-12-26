@@ -6,18 +6,6 @@ fail() {
   exit 1
 }
 
-is_revision_name() {
-  case "${1:-}" in
-    rev.[0-9]*.[0-9]*) ;;
-    *) return 1 ;;
-  esac
-  _rev_rest=${1#rev.}
-  case "$_rev_rest" in
-    *.*.*|*[!0-9.]*|.*|*.) return 1 ;;
-  esac
-  return 0
-}
-
 validate_domain() {
   _d=${1:-}
   [ -n "$_d" ] || fail "DOMAIN is required"
@@ -110,6 +98,10 @@ load_credentials() {
     400|0400|600|0600) ;;
     *) fail "TURN credentials file must have mode 400 or 600" ;;
   esac
+  read_credentials < "$_file"
+}
+
+read_credentials() {
   TURN_AUTH_USER=
   TURN_AUTH_PASS=
   _seen_user=0
@@ -137,7 +129,7 @@ load_credentials() {
         ;;
       *) fail "TURN credentials file has an unknown key" ;;
     esac
-  done < "$_file"
+  done
   [ -n "$TURN_AUTH_USER" ] || fail "TURN_USER is missing"
   [ -n "$TURN_AUTH_PASS" ] || fail "TURN_PASSWORD is missing"
 

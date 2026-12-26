@@ -1,7 +1,9 @@
 .git
 .env
+ansible
 turn/credentials*
 !turn/credentials.example
+turn/.env
 turn/standalone/.env
 turn/standalone/credentials*
 *.key

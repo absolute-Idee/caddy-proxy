@@ -1,0 +1,34 @@
+name: caddy-proxy-turn
+
+services:
+  turn:
+    image: coturn/coturn:4.19.2-r0
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    cap_drop:
+      - ALL
+    # Pinned coturn binary needs its file capability in the bounding set to exec,
+    # even on high ports.
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      DOMAIN: ${DOMAIN:-}
+      TURN_PUBLIC_IP: ${TURN_PUBLIC_IP:-}
+    entrypoint: ["/bin/sh", "/opt/turn/entrypoint.sh"]
+    tmpfs:
+      - /run/turn:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=65534,gid=65534
+    volumes:
+      - ./lib.sh:/opt/turn/lib.sh:ro
+      - ./entrypoint.sh:/opt/turn/entrypoint.sh:ro
+      - type: bind
+        source: ./credentials
+        target: /run/secrets/turn_credentials
+        read_only: true
+        bind:
+          create_host_path: false
+    ports:
+      - "3478:3478/udp"
+      - "49160-49179:49160-49179/udp"

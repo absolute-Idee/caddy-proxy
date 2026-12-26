@@ -1,205 +1,274 @@
-# Optional TURN profile
+# Optional UDP TURN relay
 
-This is an opt-in coturn service for a single public IPv4 Linux VPS. It serves
-TURN over TCP/TLS on port `5349` and relays only UDP ports `49160-49260`. It
-does not use Caddy's `forward_proxy` credentials or expose them to coturn.
+This is an opt-in coturn relay for a single public IPv4 Linux VPS running the
+Caddy HTTPS proxy. TURN is **UDP-only**: it publishes only UDP `3478` and the
+UDP relay range `49160-49179`, and clients use
+`turn:DOMAIN:3478?transport=udp`. It does not use TLS, DTLS, certificates,
+certbot, ACME, or Caddy's `forward_proxy` credentials, and it does not change
+Caddy behavior.
 
-The base `docker compose up -d` still starts only Caddy. Nothing here runs until
-the `turn` profile is enabled and its credentials file is created.
+TURN is a separate Compose project in `/opt/turn` named `caddy-proxy-turn`
+(Ansible-managed), or run from this `turn/` directory for local/manual use. It
+does not depend on `/opt/caddy-proxy`. Per host, `turn_enabled` defaults to
+`false`; when false or unset the playbook skips all TURN tasks and does not
+touch `/opt/turn`.
 
-For a separate Linux VPS without Caddy, using certbot HTTP-01 and its own
-Compose project, see [standalone/README.md](standalone/README.md). The two
-modes are independent and do not share `.env` or proxy credentials.
+## Configure in Vault (Ansible)
 
-## Prerequisites
-
-- The base Caddy stack is running and has issued a certificate for `DOMAIN` in
-  the `caddy_data` volume. The A record for `DOMAIN` must point at the VPS
-  public IPv4 address.
-- A public (globally routable) IPv4 address in `.env`:
-
-  ```sh
-  TURN_PUBLIC_IP=203.0.113.10   # replace with the VPS public IPv4
-  ```
-
-  Missing, private, loopback, link-local, multicast, documentation-range and
-  malformed addresses are rejected before coturn starts.
-- A separate TURN credential file at `turn/credentials` (gitignored and
-  excluded from Docker builds). Do not reuse the proxy login:
-
-  ```sh
-  (umask 077; cp turn/credentials.example turn/credentials)
-  # edit TURN_USER and TURN_PASSWORD (long random password, no spaces/quotes)
-  chmod 400 turn/credentials
-  sudo chown 65534:65534 turn/credentials
-  ```
-
-  `umask 077` keeps the file owner-only while you edit it; do not leave it
-  world-readable. The coturn container runs as uid/gid `65534:65534` (nonroot)
-  and reads this file read-only. The helper that copies certificates also needs
-  to read Caddy's root-owned data, so it runs as root on a read-only filesystem
-  with only `CHOWN`; published certificate directories stay root-owned with the
-  turn GID (`65534`) and group read/traverse permissions.
-
-  Generate a random password, for example:
-
-  ```sh
-  openssl rand -base64 32 | tr -d '/+='
-  ```
-
-  Keep `turn/credentials` private and out of git; credentials backups
-  (`turn/credentials*`) are ignored by git and excluded from Docker builds.
-  Missing, placeholder, malformed, duplicated, group/world-readable, or
-  `0x`-prefixed passwords make the turn container exit before rendering its
-  config or starting coturn.
-
-## Start and verify
-
-After Caddy is healthy and `turn/credentials` is in place:
+Put per-host settings in an Ansible Vault-encrypted `host_vars` file created
+directly in encrypted form, for example `ansible/host_vars/<host>.yml`:
 
 ```sh
-docker compose --profile turn up -d turn-cert-sync turn
-docker compose --profile turn ps
-docker compose --profile turn logs -f turn
+ansible-vault create ansible/host_vars/<host>.yml
 ```
 
-The certificate helper waits for
-`/data/caddy/certificates/<issuer>/$DOMAIN/$DOMAIN.crt` and `.key`, verifies a
-complete pair exists, copies only that pair into the private `turn_certs`
-volume with restricted permissions, and atomically publishes it. Caddy renews
-its certificate normally. The helper checks for changes every 30 seconds; when
-the pair changes, the turn entrypoint verifies the new key matches the
-certificate, that the certificate is not expired, and that its hostname matches
-the current `DOMAIN` (`openssl x509 -checkhost`), then cleanly restarts
-`turnserver`. The volume retains only the active revision and the previous one;
-older tracked revisions and stale partial publications are removed without
-touching the active pair. If `DOMAIN` changes, the old hostname's certificate is
-rejected and turn waits for the new domain's pair.
+Fill in:
 
-Check TLS from a machine using the DNS hostname `DOMAIN` (not a raw IP address)
-so hostname verification is meaningful:
+```yaml
+turn_enabled: true
+turn_public_ip: 203.0.113.10    # replace with this host's public unicast IPv4
+                               # (private/loopback/documentation ranges rejected)
+turn_user: relay-ops           # 3-64 chars from A-Za-z0-9._-
+turn_password: "REPLACE_WITH_LONG_RANDOM_TURN_PASSWORD"  # do not reuse proxy_password
+```
+
+Edit later with `ansible-vault edit ansible/host_vars/<host>.yml`. Keep
+credentials out of plaintext inventory and commits. Local TURN `.env` and
+`credentials` files are ignored by git. Run the normal playbook from the
+repository root:
 
 ```sh
-# TLS listener on 5349 (plain TURN is not used; cert must match DOMAIN)
-openssl s_client -connect DOMAIN:5349 -servername DOMAIN \
-  -verify_hostname DOMAIN -verify_return_error </dev/null
+ansible-playbook -i ansible/inventory.ini ansible/playbook.yml --ask-vault-pass
 ```
 
-Use the dedicated Firefox profile check below to verify that WebRTC selects a
-local TURN relay candidate and that audio flows both directions. A wrong
-password must not produce a relay candidate. If you use diagnostic tools, do not
-pass `TURN_PASSWORD` on the command line; command-line arguments are visible in
-process listings.
+Requirements when `turn_enabled: true`:
 
-### Firewall and Docker caveat
+- `turn_public_ip`, `turn_user`, and `turn_password` are required; the playbook
+  validates them (including `lib.sh` format/placeholder rules) before making
+  changes.
+- `proxy_domain` must already be a valid DNS name (validated for Caddy) and is
+  used as the TURN realm. Point its A record at `turn_public_ip` so clients can
+  use `DOMAIN`; TURN does not read or add certificates/ACME.
+- `turn_user` must be 3-64 chars from `A-Za-z0-9._-` and not a placeholder.
+  `turn_password` must be 16-128 chars from `A-Za-z0-9._+=?@%-`, must not start
+  with `0x`/`0X`, and must not look like a placeholder. Do not reuse the proxy
+  password.
+- On the host, the playbook creates `/opt/turn` (root, mode `0700`), copies only
+  `lib.sh`, `entrypoint.sh`, and `docker-compose.yml`, renders `/opt/turn/.env`
+  (root, mode `0600`) from `proxy_domain`/`turn_public_ip`, and renders
+  `/opt/turn/credentials` as `65534:65534` mode `0400` with `no_log` and
+  `diff: false`. Changed assets, env, or credentials use
+  `docker compose up -d --remove-orphans --force-recreate` in `/opt/turn`.
 
-Allow inbound, from the internet:
+### Manual local Docker usage
 
-- TCP `5349` (TURN over TLS)
-- UDP `49160-49260` (relay range, published 1:1)
+Without Ansible, from this `turn/` directory:
 
-Keep ports `80/tcp` and `443/tcp` for Caddy. Allow outbound UDP from the VPS to
-peer ports on the internet: TURN relays client traffic to arbitrary peer UDP
-ports, so an outbound firewall that only permits DNS/HTTP will break relaying.
-Do not publish or allow `3478/tcp`, `3478/udp`, `5349/udp`, `5766`, `9641`, or
-any other TURN/admin port. The generated coturn config disables plain UDP and
-TCP listeners and CLI, and does not start DTLS.
+```sh
+(umask 077; cp .env.example .env)
+# edit DOMAIN and TURN_PUBLIC_IP; keep .env owner-only (mode 600)
+(umask 077; cp credentials.example credentials)
+# edit TURN_USER and TURN_PASSWORD; this is separate from the proxy login
+chmod 400 credentials
+sudo chown 65534:65534 credentials
+docker compose up -d
+```
 
-Docker-published ports are forwarded by Docker's iptables rules; `ufw` rules on
-the host may not block or allow them the way an `INPUT` rule would. Prefer the
-cloud provider's firewall/security group as the source of truth, and test from
-outside the VPS. If host-level filtering is required, use a `DOCKER-USER`
-iptables chain rule (or disable Docker's direct publishing for the turn
-profile) rather than relying on `ufw deny`.
+`credentials` contains the TURN username/password and is ignored by git and
+Docker builds. The `turn` service runs as nonroot `65534:65534`, read-only,
+with `NET_BIND_SERVICE` and a private tmpfs config (mode `0600`, on tmpfs). The
+generated coturn config uses `no-tcp`, `no-tcp-relay`, `no-tls`, explicitly
+disables DTLS and CLI (`dtls=0`, `cli=0`), and restricts relay ports to
+`49160-49179`. Credentials are not passed in argv and are not logged by our
+scripts; coturn itself can include the username in authentication-failure log
+lines, but not the password.
 
-## Credentials, renewal, and rollback
+## Start, verify, and usage
 
-- Credentials live only in the bind-mounted `turn/credentials` file and the
-  generated configuration on the turn container's private tmpfs (mode `0600`).
-  They are not passed in argv, not in the base `.env`, and not logged by our
-  scripts. coturn itself can include the username in authentication-failure
-  log lines; it does not log the password.
-- Rotate credentials by editing `turn/credentials`, keeping mode `400` owned by
-  `65534:65534`, then recreating only the turn service:
-  `docker compose --profile turn up -d --force-recreate turn`.
-- Certificate renewal is automatic through Caddy and `turn-cert-sync`; no
-  restart of Caddy is needed.
-- Roll back TURN alone without touching Caddy:
+With Ansible: set `turn_enabled: true` and the TURN variables in Vault, then
+rerun the playbook. Inspect status on the host:
 
-  ```sh
-  docker compose --profile turn stop turn turn-cert-sync
-  docker compose --profile turn rm -f turn turn-cert-sync
-  ```
+```sh
+cd /opt/turn
+docker compose ps
+docker compose logs -f turn
+```
 
-  Then close TCP `5349` and UDP `49160-49260` in the cloud firewall. Remove
-  the generated `turn_certs` volume only after the containers are gone, and
-  remove `turn/credentials` if you no longer need TURN. Caddy and its volumes
-  are unchanged. Certificate volume retention is bounded to active plus
-  previous; do not run broad cleanup commands inside `turn_certs`.
+For manual local use, run `docker compose ps` / `docker compose logs -f turn`
+from `turn/`. The endpoint is `turn:DOMAIN:3478?transport=udp` (no
+`turns:`/TLS fallback). A wrong password must not produce a relay candidate.
+If you use diagnostic tools, do not pass `TURN_PASSWORD` on the command line;
+command-line arguments are visible in process listings.
 
-## Firefox verification (dedicated profile)
+Use the Firefox check below to verify WebRTC selects a local TURN relay
+candidate and audio flows both directions. There is no TLS check to run because
+TURN is UDP-only and uses no certificates.
+
+### Firefox verification (dedicated profile)
 
 Use a dedicated, disposable Firefox profile for testing; do not put TURN
 credentials into your everyday profile or commit a filled `user.js`. `HOST`
-must be the DNS hostname for `DOMAIN`, never a raw IPv4 address, so TLS
-hostname verification is meaningful. The three preferences below are the
-minimal set this repository expects from Firefox's documented ICE defaults;
-they have not been tested end-to-end against every Firefox version.
+must be the DNS hostname for `proxy_domain`, never a raw IPv4 address.
 
-Create and open the profile through `about:profiles` (for example, create a
-`turn-test` profile and launch it in a new browser), and note its root
-directory shown there. Close that Firefox window before editing `user.js` in
-the profile root, replacing the placeholders only locally:
+Create/open the profile through `about:profiles` (for example a `turn-test`
+profile), note its root directory, and close that Firefox window before editing
+`user.js` in the profile root, replacing placeholders only locally:
 
 ```js
 // Replace HOST, TURN_USER, TURN_PASSWORD only in the local profile.
-user_pref("media.peerconnection.default_iceservers", "[{\"urls\":[\"turns:HOST:5349?transport=tcp\"],\"username\":\"TURN_USER\",\"credential\":\"TURN_PASSWORD\"}]");
+user_pref("media.peerconnection.default_iceservers", "[{\"urls\":[\"turn:HOST:3478?transport=udp\"],\"username\":\"TURN_USER\",\"credential\":\"TURN_PASSWORD\"}]");
 user_pref("media.peerconnection.use_document_iceservers", false);
 user_pref("media.peerconnection.ice.relay_only", true);
 ```
 
-Reopen that profile from `about:profiles`, confirm the prefs in `about:config`,
-and install/configure FoxyProxy only in this dedicated profile if you also use
-it with the Caddy HTTPS proxy (`DOMAIN:443`, with the base proxy credentials
-from `.env`). Then make a Discord call to a second participant who is not using
-this same TURN relay. Do not use two tabs in the same profile as a self-peer
-test: peers on `TURN_PUBLIC_IP` are denied, and both sides would share this
-relay. In `about:webrtc`, confirm the selected local candidate is the TURN relay
-candidate for `turns:HOST:5349?transport=tcp` and that audio is audible in both
-directions. A wrong password must not produce a relay candidate.
+Reopen the profile, confirm the prefs in `about:config`, and make a call (for
+example Discord) to a second participant not using this relay. Do not use two
+tabs in the same profile as a self-peer test: peers on `turn_public_ip` are
+denied, and both sides would share this relay. In `about:webrtc`, confirm the
+selected local candidate is the TURN relay candidate for
+`turn:HOST:3478?transport=udp` and that audio is audible in both directions. A
+wrong password must not produce a relay candidate.
 
-The profile preferences contain the TURN password in clear text. Any page or
-extension running in that profile can trigger WebRTC using those credentials,
-and anything with access to the profile directory can read them; keep the
-profile local and disposable.
+The profile preferences contain the TURN password in clear text. Anything with
+access to the profile directory can read them; keep the profile local and
+disposable. These preferences only cover WebRTC ICE/TURN in Firefox; TURN is
+not an HTTPS proxy. Apps with their own TURN configuration may ignore browser
+ICE prefs; there is no guaranteed Discord compatibility. Anyone holding
+`TURN_USER`/`TURN_PASSWORD` can use the relay; use a long random TURN-only
+password and rotate it to revoke old credentials.
 
-These preferences only cover WebRTC ICE/TURN in Firefox; they are not an HTTP
-proxy setup. In particular:
+FoxyProxy for the Caddy HTTPS proxy is independent of TURN: configure it only
+with the base proxy hostname/port `443` and proxy credentials from the Caddy
+`.env`, not with TURN credentials.
 
-- TURN over TLS is not HTTPS; it only carries TURN allocations for WebRTC.
-- Apps with their own TURN configuration (including many chat/VoIP sites such
-  as Discord) may ignore browser ICE prefs or require different transports.
-  There is no guaranteed Discord compatibility.
-- Anyone holding `TURN_USER`/`TURN_PASSWORD` can use the relay; the credentials
-  are exposed to the local profile and any client configured with them. Use a
-  long random TURN-only password and revoke by rotating it.
-- coturn's TLS endpoint (`5349`) accepts TLS, not plain TURN; a plain TCP/STUN
-  connection to `5349` is reset. Plain TCP/UDP `3478` is not published. Verify
-  this yourself on the target host with the checks above rather than assuming
-  firewall behavior.
+## Network and firewall
+
+Allow inbound, from the internet:
+
+- UDP `3478` (TURN)
+- UDP `49160-49179` (relay range, published 1:1)
+
+Keep TCP `80` and `443` for Caddy. Allow outbound UDP from the VPS to peer ports
+on the internet: TURN relays client traffic to arbitrary peer UDP ports, so an
+outbound firewall that only permits DNS/HTTP will break relaying. Do not
+publish or allow TCP `3478`, TCP/UDP `5349`, `5766`, `9641`, or other
+TURN/admin ports. The generated config disables TCP, TLS, DTLS, and CLI, and
+restricts relay ports to `49160-49179`.
+
+When TURN is enabled, the playbook adds `3478/udp` and `49160:49179/udp` in
+addition to Caddy's `80/tcp` and `443/tcp` through its UFW block. It ensures
+`ufw` is installed via `ansible.builtin.apt` on Debian/Ubuntu when missing,
+reads status with `LC_ALL=C`, and fails closed on unknown/error status. By
+design the UFW block opens SSH from any source address: `ufw prepend allow
+22/tcp` is applied whenever UFW is active or inactive, and on inactive UFW
+the live SSH port from `SSH_CONNECTION` is also prepended from any source
+(unique ports, so `22` is not duplicated). If UFW is already active it
+prepends the all-source `22/tcp` allow rule and adds the Caddy/TURN allow
+rules, without enabling UFW, detecting the live SSH port, or changing existing
+rules/policies. If UFW is inactive it reads the live SSH server port from the
+fourth field of `SSH_CONNECTION` (`become: false`), requires a numeric
+`1..65535` port, fails before changing anything if unknown, prepends
+all-source allow rules for the unique ports `[22, live SSH port]`
+(`ufw prepend allow <port>/tcp`) so they are evaluated before pre-existing
+deny rules, seeds the Caddy/TURN rules, then runs `ufw --force enable`. Both
+`22/tcp` and the detected live SSH port are opened from all source addresses
+(not only the current client IP); use the cloud firewall/security group or
+other SSH hardening to restrict sources. Existing rules, other ports, and
+default policies are preserved; the playbook never runs `ufw reset`, and check
+mode performs only read-only status/SSH checks while allow/enable/install
+tasks are skipped (when `ufw` is absent in check mode, status-dependent tasks
+are skipped too). Also open those ports (and your SSH ports) in the cloud
+security group/firewall. Docker publishes ports through its own iptables
+rules, which can bypass UFW `INPUT` rules; use the cloud firewall/security
+group as the source of truth, or a `DOCKER-USER` chain rule if host filtering
+is required, and verify from outside the host.
+
+## Rotation
+
+Rotate TURN credentials by updating `turn_user`/`turn_password` in Vault and
+rerunning the playbook. Rendered asset/env/credential changes recreate the TURN
+container via `docker compose up -d --remove-orphans --force-recreate` in
+`/opt/turn`. For manual local use, edit `turn/credentials` (keep mode `400`
+owned by `65534:65534`) and run
+`docker compose up -d --force-recreate turn` in `turn/`.
+
+## Migration from earlier TLS TURN versions (before updating)
+
+The earlier Caddy TURN profile (`turn` + `turn-cert-sync` with TLS `5349/tcp`
+and UDP `49160-49260`) and the standalone ACME/certbot mode
+(`caddy-turn-standalone` with `acme`, `turn-cert-sync`, `turn`) are removed.
+Before updating to this version:
+
+1. Stop and remove the old TURN containers so fresh containers can bind the new
+   ports. Overlapping relay ports matter: old relay `49160-49260/udp` overlaps
+   the new `49160-49179/udp`, and old `5349/tcp` is no longer used. From the
+   old Caddy project root (if the old profile was used):
+   `docker compose --profile turn rm -sf turn turn-cert-sync`. If the old
+   standalone mode ran on this host, from its `turn/standalone` directory:
+   `docker compose down` (do not pass `-v` if you want to keep volumes for
+   inspection). Its `acme` container also used TCP `80`, which conflicts with
+   Caddy. Do not rely on the new project's `--remove-orphans`: old containers
+   have fixed names (`turn`, `turn-cert-sync`, `acme`) outside the new
+   `caddy-proxy-turn` project.
+2. Preserve Caddy volumes and project. Do not run `docker compose down -v` on
+   the Caddy stack. Caddy is deployed at `/opt/caddy-proxy` with the default
+   project name `caddy-proxy`, preserving `caddy_data`/`caddy_config` from an
+   existing default-project deployment. Record the old `.env` proxy values in
+   Vault first, because the playbook renders `/opt/caddy-proxy/.env` from Vault.
+3. Update firewall rules before enabling TURN: remove old `5349/tcp` and
+   `49160:49260/udp` rules manually from UFW and the cloud firewall/security
+   group, then allow UDP `3478` and UDP `49160-49179`. The playbook only adds
+   allow rules (to an active UFW after prepending an all-source `22/tcp` SSH
+   rule, or to an inactive UFW after prepending all-source allows for the
+   unique ports `[22, live SSH port]` from `SSH_CONNECTION` and before
+   `ufw --force enable`); it never resets or deletes rules, so cloud rules
+   and stale-rule cleanup are manual. A stale wide relay rule
+   (`49160:49260/udp`) should not remain once the old setup is retired.
+4. After old containers are gone, remove stale `/opt/turn/cert-sync.sh` if
+   present and remove unused old certificate volumes (the old `turn_certs`
+   volume and standalone ACME volume) only when you no longer need them. Caddy
+   volumes stay untouched.
+5. Configure TURN in Vault and rerun the playbook. A manual root `.env`
+   `TURN_PUBLIC_IP` entry is obsolete; TURN uses `/opt/turn/.env` (or
+   `turn/.env` for manual local use) and `turn/credentials`.
+
+## Disabling and rollback
+
+Setting `turn_enabled: false` (or removing it) and rerunning skips TURN
+management; it performs no automatic teardown and leaves Caddy untouched. To
+retire TURN manually on the host:
+
+```sh
+cd /opt/turn
+docker compose down
+```
+
+(or `docker compose down` in `turn/` for manual local use). The playbook never
+resets, deletes rules, or disables UFW, so close UDP `3478` and UDP
+`49160-49179` manually in UFW/cloud firewall
+(`ufw delete allow 3478/udp` and `ufw delete allow 49160:49179/udp`), and remove
+`/opt/turn/credentials` and `/opt/turn/.env` if no longer needed. Caddy and its
+`caddy_data`/`caddy_config` volumes/project are unchanged. If the playbook
+enabled UFW when it was inactive, it leaves UFW enabled with the SSH and
+Caddy/TURN allow rules; disable UFW manually only if you want to return to the
+prior state. The playbook-managed all-source SSH allow rules (`22/tcp` and,
+when UFW was inactive, the live SSH port) are also left in place and must be
+removed manually if no longer wanted. Old TLS firewall rules and old
+certificate volumes must be removed separately if migrating.
 
 ## Local checks
 
 The repository scripts can be checked without starting the production stack:
 
 ```sh
-for f in turn/lib.sh turn/cert-sync.sh turn/entrypoint.sh; do
+for f in turn/lib.sh turn/entrypoint.sh; do
   sh -n "$f" || exit 1
 done
 docker compose config >/dev/null
-docker compose --profile turn config >/dev/null
+DOMAIN=relay-prod.net TURN_PUBLIC_IP=203.0.113.10 docker compose -f turn/docker-compose.yml config >/dev/null
+ansible-playbook --syntax-check -i ansible/inventory.example.ini ansible/playbook.yml
 ```
 
-The turn service is intentionally isolated to TCP `5349`, UDP relay
-`49160-49260`, a read-only filesystem, a private tmpfs config, and a dedicated
-`turn_certs` volume.
+The turn service is intentionally isolated to UDP `3478`, UDP relay
+`49160-49179`, a read-only filesystem, a private tmpfs config, and no named
+certificate volume.

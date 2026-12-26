@@ -16,42 +16,128 @@ Probe / visitor     --TLS 443, GET or CONNECT without auth----> Caddy --> file_s
 
 | Path | Purpose |
 | --- | --- |
-| `Dockerfile` | Builds Caddy with `forwardproxy@naive` via xcaddy |
-| `docker-compose.yml` | Runs the container, ports 80 and 443/tcp, persistent cert volumes |
+| `Dockerfile` | Optional local build of Caddy with `forwardproxy@naive` via xcaddy |
+| `docker-compose.yml` | Runs the published `urbaevmax/caddy-proxy:latest` image on ports 80 and 443/tcp with persistent `caddy_data`/`caddy_config` volumes |
 | `Caddyfile` | Proxy + static site config, values come from `.env` |
-| `.env.example` | Template for domain, email, credentials, probe domain, optional TURN public IPv4 |
+| `.env.example` | Template for domain, email, proxy credentials and probe domain (no TURN vars) |
 | `site/` | The fake website. Edit freely; it's mounted read-only. |
-| `turn/` | Optional coturn TLS/UDP relay profile, certificate sync helper, docs |
+| `ansible/` | Playbook, safe example inventory, Docker installer, templates and Vault workflow |
+| `turn/` | Optional UDP-only coturn assets, env/credentials examples and docs |
 
 ## Deploy
 
+The supported deployment uses Ansible and installs the Caddy project in
+`/opt/caddy-proxy`. The default Compose project name is `caddy-proxy`, which
+preserves the `caddy_data` and `caddy_config` volumes used by an existing
+default-project deployment. No certbot is installed or used: Caddy obtains and
+renews its own certificate.
+
 1. **DNS.** Create an A record for your domain pointing at the VPS IP. DNS only: no Cloudflare orange cloud or other CDN proxying.
 
-2. **VPS.** Install Docker (with the compose plugin) and set up the firewall:
+2. **Inventory.** Copy the safe example and edit the host alias (the example
+   inventory is tracked; `ansible/inventory.ini` is gitignored):
 
    ```sh
-   curl -fsSL https://get.docker.com | sh
-   ufw allow 22/tcp
-   ufw allow 80/tcp
-   ufw allow 443/tcp
-   ufw deny 443/udp
-   ufw enable
+   cp ansible/inventory.example.ini ansible/inventory.ini
+   # edit ansible/inventory.ini; user/identity can come from ~/.ssh/config
    ```
 
-3. **Configure and start.**
+3. **Vault-encrypted per-host settings.** Create the vars file directly in
+   encrypted form; do not create plaintext first:
 
    ```sh
-   git clone <this repo> caddy-proxy && cd caddy-proxy
-   cp .env.example .env
-   # generate values:
-   openssl rand -base64 32 | tr -d '/+='      # PROXY_PASS
-   echo "$(openssl rand -hex 8).localhost"    # PROBE_DOMAIN
-   nano .env
-   docker compose up -d --build
-   docker compose logs -f caddy               # wait for "certificate obtained successfully"
+   ansible-vault create ansible/host_vars/<host>.yml
    ```
 
-4. **Verify** (from any machine, replace the placeholders):
+   Fill in these required values (see `ansible/host_vars/example.yml.example`):
+
+   ```yaml
+   proxy_domain: your-real-domain.net
+   acme_email: ops@your-real-domain.net
+   proxy_user: proxy-ops
+   proxy_password: "REPLACE_WITH_LONG_RANDOM_32_BYTE_VALUE"
+   probe_domain: REPLACE_WITH_RANDOM_HEX.localhost
+   ```
+
+   Generate values with `openssl rand -base64 32 | tr -d '/+='` for
+   `proxy_password` and `echo "$(openssl rand -hex 8).localhost"` for
+   `probe_domain`. Edit later with
+   `ansible-vault edit ansible/host_vars/<host>.yml`. Keep real credentials and
+   private inventory out of plaintext files and commits; local
+   `ansible/inventory.ini`, `ansible/host_vars/*`, `ansible/group_vars/*`,
+   `.env`, `turn/.env` and `turn/credentials*` are ignored by git.
+
+   Optional TURN is configured per host in the same file: `turn_enabled` is
+   `false` by default; set it to `true` with `turn_public_ip`, `turn_user` and
+   `turn_password`. See [turn/README.md](turn/README.md).
+
+4. **Run the playbook** from the repository root:
+
+   ```sh
+   ansible-playbook -i ansible/inventory.ini ansible/playbook.yml --ask-vault-pass
+   ```
+
+   Before any mutation the playbook validates `proxy_domain`, `proxy_user`,
+   `proxy_password`, `probe_domain` (must end in `.localhost`) and `acme_email`;
+   values must be non-placeholders using the documented safe character sets so
+   they cannot break `.env`/Caddyfile interpolation. It installs Docker Engine
+   and the Compose plugin via `ansible/docker-install.sh` if missing.
+
+   The playbook also manages UFW without resetting it. By design it opens SSH
+   from any source address: it prepends `22/tcp` from any source whenever UFW
+   is active or inactive, and when UFW is inactive it also prepends the live
+   SSH port detected from `SSH_CONNECTION` from any source (unique ports, so
+   `22` is not duplicated). Use the cloud firewall/security group or other SSH
+   hardening to restrict sources. It checks for `ufw` and, on Debian/Ubuntu
+   hosts only, installs it with `ansible.builtin.apt` when missing (on other
+   platforms a missing `ufw` fails closed). It reads `ufw status` with
+   `LC_ALL=C` and fails closed if the status is an error or neither
+   `Status: active` nor `Status: inactive`.
+   - **UFW already active:** it prepends an all-source `22/tcp` SSH allow
+     rule, then adds allow rules for `80/tcp` and `443/tcp` (plus `3478/udp`
+     and `49160:49179/udp` only when `turn_enabled` is true). It does not
+     enable UFW, detect the live SSH port, or change existing rules/policies.
+   - **UFW inactive:** it reads the live server SSH port from the fourth field
+     of `SSH_CONNECTION` on the remote host (`become: false`), requires a
+     numeric port in `1..65535`, and fails before changing anything if the
+     port is unknown. It then prepends all-source allow rules for the unique
+     ports `[22, live SSH port]` (`ufw prepend allow <port>/tcp`), so they are
+     evaluated before pre-existing deny rules and `22/tcp` is not duplicated
+     when the live port is also 22. It seeds the same `80/tcp`, `443/tcp` and
+     (when enabled) TURN rules, and runs `ufw --force enable`. Existing rules,
+     other ports, and default policies are preserved; the playbook never runs
+     `ufw reset`.
+
+   Allow rules are idempotent (changed only on `Rule inserted`/`Rule added`/
+   `Rules updated`, not `Skipping ...`), and check mode is safe: status and
+   the SSH port are read without changing the host, while install/allow/
+   enable changes are skipped (in check mode when `ufw` is still absent,
+   status-dependent UFW tasks are skipped instead of failing). Ensure your
+   cloud firewall/security group also permits the SSH ports you use (`22` and
+   any live SSH port), especially when UFW was previously inactive. Docker
+   publishes ports through its own iptables rules, which can bypass UFW
+   `INPUT` rules; keep the cloud firewall as the source of truth or add a
+   `DOCKER-USER` rule and verify from outside the host. It copies only
+   allowlisted assets (`Caddyfile`, `docker-compose.yml`, `site/`) to `/opt/caddy-proxy`
+   (root-owned directory mode `0700`), renders `/opt/caddy-proxy/.env` from
+   Vault (mode `0600`, `no_log`), and starts or force-recreates Caddy on
+   changed assets/settings with `docker compose up -d --pull always
+   [--force-recreate]`, pulling the published `urbaevmax/caddy-proxy:latest`
+   image. Existing Caddy project volumes are preserved.
+
+   The published image supports **linux/amd64 only**.
+
+   For a manual local deployment instead of Ansible, clone into a directory
+   named `caddy-proxy` (so the default project name stays `caddy-proxy`), copy
+   `.env.example` to `.env` (mode `600`), fill it in, and run
+   `docker compose up -d --pull always`; don't run `docker compose down -v` if
+   you need to keep `caddy_data`. On non-amd64 hosts, or to build the image
+   yourself, use the optional `Dockerfile`:
+   `docker build -t urbaevmax/caddy-proxy:latest .` before
+   `docker compose up -d` (Compose uses the image and does not build
+   automatically).
+
+5. **Verify** (from any machine, replace the placeholders):
 
    ```sh
    # 1. The site is served
@@ -68,7 +154,14 @@ Probe / visitor     --TLS 443, GET or CONNECT without auth----> Caddy --> file_s
    curl -I -x https://DOMAIN:443 http://PROBE_DOMAIN
    ```
 
-Updating the site doesn't need a restart. Changes to `Caddyfile` or `.env` need `docker compose up -d --force-recreate`. To pick up a newer Caddy or plugin, run `docker compose build --pull --no-cache && docker compose up -d`.
+Updating the site doesn't need a restart. Changes to `Caddyfile` or `.env` need
+`docker compose up -d --force-recreate` in `/opt/caddy-proxy` when done manually;
+the playbook does this automatically when rendered assets or `.env` change. To
+pick up a newer published image, run
+`docker compose pull && docker compose up -d --force-recreate` (or rerun the
+playbook, which uses `--pull always`). If you built the optional `Dockerfile`
+locally, rebuild with
+`docker build --pull --no-cache -t urbaevmax/caddy-proxy:latest . && docker compose up -d --force-recreate`.
 
 ## FoxyProxy
 
@@ -77,17 +170,55 @@ Updating the site doesn't need a restart. Changes to `Caddyfile` or `.env` need 
 3. **Chrome:** after enabling the proxy, open `http://PROBE_DOMAIN` once. That's the only URL that answers with `407`, which makes the browser send your credentials. They're cached until the browser restarts, so repeat after a restart.
    **Firefox:** FoxyProxy usually sends the credentials up front. If proxied sites don't load, do the same probe-domain step.
 
-## Optional TURN relay
+## Optional UDP TURN relay
 
-A separate opt-in `turn` Compose profile can run coturn on the same VPS for
-WebRTC TURN over TLS (TCP `5349`, UDP relay `49160-49260`). It does not change
-Caddy or use the proxy credentials. The base `docker compose up -d` ignores it
-until enabled. See [turn/README.md](turn/README.md) for prerequisites, the
-separate gitignored `turn/credentials` file, firewall/cloud rules (including
-the Docker/UFW caveat), certificate renewal, rollback, and Firefox `about:webrtc`
-verification. For a separate VPS with no Caddy, using certbot HTTP-01 instead,
-see [turn/standalone/README.md](turn/standalone/README.md); both modes are
-independent.
+An opt-in, per-host coturn relay can run on the same VPS as a separate Compose
+project named `caddy-proxy-turn` in `/opt/turn`. It is UDP-only: it publishes
+only UDP `3478` and UDP `49160-49179`, uses `turn:DOMAIN:3478?transport=udp`,
+and does not use TLS, certificates, certbot, or Caddy's proxy credentials. It
+does not change Caddy; `turn_enabled` defaults to `false` and skips all TURN
+tasks, including `/opt/turn`, when false. Setting `turn_enabled: false` and
+rerunning skips TURN management without touching Caddy; manual teardown is
+`cd /opt/turn && docker compose down` plus closing UDP `3478` and
+`49160-49179` in UFW/cloud firewall. See [turn/README.md](turn/README.md) for
+Vault settings, manual local usage, firewall/cloud rules (including the
+Docker/UFW caveat), verification, rotation, disabling/rollback, and migration.
+
+## Migration from earlier TLS TURN versions (before updating)
+
+The earlier Caddy TURN profile and the old standalone ACME mode are removed. If
+you deployed either one, migrate **before** updating to this version:
+
+1. Stop and remove old TURN containers so their overlapping relay ports and old
+   TLS port are released. From the old project root (only if using that mode):
+   `docker compose --profile turn rm -sf turn turn-cert-sync`. For the old
+   standalone mode, from its `turn/standalone` directory:
+   `docker compose down` (do not add `-v` yet if you want to inspect volumes).
+   Old containers used fixed names (`turn`, `turn-cert-sync`, `acme`), so the
+   new project's `--remove-orphans` will not remove them for you.
+2. Preserve Caddy data and its Compose project: do not run
+   `docker compose down -v` on the Caddy stack and do not replace the
+   `caddy-proxy` project name/volumes. Record the proxy values currently in
+   `/opt/caddy-proxy/.env` in Vault before the playbook renders that file.
+3. Update firewall rules. Old rules allowed TCP `5349` and UDP
+   `49160-49260`; remove `5349/tcp` and `49160:49260/udp` manually from UFW
+   and the cloud security group, then allow UDP `3478` and UDP `49160-49179`
+   for the new relay. The playbook only adds allow rules and never runs
+   `ufw reset` or removes rules, so stale rules stay until removed manually:
+   on an active UFW it prepends an all-source `22/tcp` SSH rule and adds the
+   Caddy/TURN rules, and on an inactive UFW it prepends all-source allow rules
+   for the unique ports `[22, live SSH port]` from `SSH_CONNECTION` (failing
+   closed if unknown), seeds the same rules, then runs `ufw --force enable`.
+   Update the cloud firewall yourself (and see the Docker/UFW caveat above).
+   Relay ports `49160-49179` overlap the old range, which is why old containers
+   must be removed first.
+4. After the old containers are gone, remove the obsolete file
+   `/opt/turn/cert-sync.sh` if present, and remove unused old certificate volumes
+   (for example the old `turn_certs` volume or standalone ACME volume) only if
+   you no longer need them. Keep `caddy_data`/`caddy_config`.
+5. Re-run the playbook with the new Vault settings. Old TURN variables in a
+   manual root `.env` are obsolete; TURN now uses `turn/.env` (or `/opt/turn/.env`
+   rendered from `proxy_domain` and `turn_public_ip`) and `turn/credentials`.
 
 ## Known limits
 

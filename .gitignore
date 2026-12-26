@@ -2,5 +2,13 @@
 .DS_Store
 turn/credentials*
 !turn/credentials.example
+turn/.env
 turn/standalone/.env
 turn/standalone/credentials*
+ansible/inventory.ini
+ansible/host_vars/*
+!ansible/host_vars/example.yml.example
+ansible/group_vars/*
+ansible/*.retry
+ansible/vault-pass*
+*.vault
