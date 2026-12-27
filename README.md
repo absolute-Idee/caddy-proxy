@@ -11,6 +11,28 @@ Probe / visitor     --TLS 443, GET or CONNECT without auth----> Caddy --> file_s
 - Without valid credentials, proxy requests get the site's normal response, never a `407`. `hide_ip` and `hide_via` strip identifying headers.
 - The admin API is off and the `Server` header is removed.
 
+## Optional services
+
+TURN and the Telegram WEB proxy are independent optional per-host services controlled by
+Ansible Vault flags, both disabled by default. Enable either, both or neither in the encrypted
+host vars; there is no need to copy service `.example` files.
+
+- **TURN:** UDP-only coturn via `turn_enabled`; publishes UDP `3478` and `49160-49179`. See
+  [turn/README.md](turn/README.md).
+
+  ```
+  TURN client <--UDP 3478--> coturn <--relay UDP 49160-49179--> peer
+  (relay range 49160-49179 is allocated server-side; flows are bidirectional)
+  ```
+
+- **Telegram WEB proxy:** `tproxy_enabled` runs `tproxy-server` plus an internal MTProxy behind a
+  Caddy HTTPS base-path route, with no extra published ports. See
+  [tproxy/README.md](tproxy/README.md).
+
+  ```
+  Telegram WEB client --HTTPS 443 /<base-path>/...--> Caddy --> tproxy-server (127.0.0.1:8080) --> internal MTProxy (127.0.0.1:2398) --> Telegram
+  ```
+
 ## Requirements
 
 - An Ubuntu host with SSH access and a public IPv4 address. The playbook's Docker installer supports Ubuntu; on other Linux distributions preinstall Docker Engine, the Compose plugin and `ufw` (missing `ufw` fails closed unless installed on Debian/Ubuntu).
