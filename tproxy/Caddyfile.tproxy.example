@@ -1,0 +1,13 @@
+# Example opt-in relay route snippet (Mode B, base path prefix).
+# Copy/render this into the import glob mounted by docker-compose.tproxy.yml.
+# Keep the prefix in the forwarded URI (no path transformation), and add no
+# access logging of raw URIs or credential headers.
+@tproxy {
+	host {$DOMAIN}
+	path /BASE_PATH/*
+}
+reverse_proxy @tproxy 127.0.0.1:8080 {
+	transport http {
+		response_header_timeout 40s
+	}
+}

@@ -5,6 +5,11 @@ turn/credentials*
 turn/.env
 turn/standalone/.env
 turn/standalone/credentials*
+tproxy/runtime/
+tproxy/.env
+/tproxy.caddy
+__pycache__/
+*.pyc
 ansible/inventory.ini
 ansible/host_vars/*
 !ansible/host_vars/example.yml.example

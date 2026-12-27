@@ -1,0 +1,62 @@
+services:
+  caddy:
+    volumes:
+      - ./tproxy.caddy:/etc/caddy/tproxy/tproxy.caddy:ro
+
+  tproxy-server:
+    image: urbaevmax/tproxy-server:latest
+    container_name: caddy-proxy-tproxy-server
+    restart: unless-stopped
+    network_mode: "service:caddy"
+    depends_on:
+      caddy:
+        condition: service_started
+      mtproxy:
+        condition: service_started
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=10001,gid=10001
+    volumes:
+      - ./tproxy/runtime/config.json:/etc/tproxy-server/config.json:ro
+      - ./tproxy/runtime/profiles.json:/etc/tproxy-server/profiles.json:ro
+      - ./tproxy/runtime/token.key:/etc/tproxy-server/token.key:ro
+      - ./site:/srv/site:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8081/healthz"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+
+  mtproxy:
+    image: urbaevmax/mtproxy:latest
+    container_name: caddy-proxy-mtproxy
+    restart: unless-stopped
+    network_mode: "service:caddy"
+    depends_on:
+      caddy:
+        condition: service_started
+    user: "10002:10002"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=1m,mode=0700,uid=10002,gid=10002
+    env_file:
+      - ./tproxy/runtime/mtproxy.env
+    volumes:
+      - ./tproxy/runtime/mtproxy_secret:/run/secrets/mtproxy_secret:ro
+      - ./tproxy/runtime/routes:/var/lib/mtproxy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://127.0.0.1:8888/stats"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 10s

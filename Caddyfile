@@ -21,6 +21,9 @@
 		}
 		@connect method CONNECT
 		respond @connect 405
+		# Opt-in Telegram WEB proxy prefix route (tproxy/Caddyfile.tproxy.example).
+		# The glob is empty when tproxy is disabled, so no route is added.
+		import /etc/caddy/tproxy/*.caddy
 	}
 
 	root * /srv/site

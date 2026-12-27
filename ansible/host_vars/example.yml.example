@@ -13,3 +13,15 @@ turn_enabled: false
 # turn_public_ip: 203.0.113.10
 # turn_user: relay-user
 # turn_password: "REPLACE_WITH_LONG_RANDOM_TURN_PASSWORD"
+
+# Optional Telegram WEB proxy relay (tproxy). Disabled by default; requires all
+# four values from Vault when true. Generate the secret with
+#   openssl rand -hex 16
+# and the persistent token key with
+#   openssl rand -base64 32
+# (base64 of exactly 32 bytes). Never commit real values.
+tproxy_enabled: false
+# tproxy_base_path: your-site-slug
+# tproxy_secret: "REPLACE_WITH_32_LOWERCASE_HEX_CHARACTERS"
+# tproxy_token_key_b64: "REPLACE_WITH_BASE64_TOKEN_KEY_44_CHARS="
+# tproxy_public_ip: 203.0.113.10
