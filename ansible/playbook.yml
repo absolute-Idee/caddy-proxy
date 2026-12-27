@@ -6,6 +6,15 @@
     caddy_project_dir: /opt/caddy-proxy
     turn_dir: /opt/turn
     turn_src_dir: "{{ repo_root }}/turn"
+    tproxy_src_dir: "{{ repo_root }}/tproxy"
+    tproxy_build_src_dir: "{{ tproxy_src_dir }}/build"
+    tproxy_dir: "{{ caddy_project_dir }}/tproxy"
+    tproxy_runtime_dir: "{{ tproxy_dir }}/runtime"
+    tproxy_routes_dir: "{{ tproxy_runtime_dir }}/routes"
+    tproxy_compose_override: "{{ caddy_project_dir }}/docker-compose.tproxy.yml"
+    tproxy_caddy_snippet: "{{ caddy_project_dir }}/tproxy.caddy"
+    tproxy_managed_marker: "{{ caddy_project_dir }}/.tproxy-managed"
+    tproxy_enabled_effective: "{{ tproxy_enabled | default(false) | bool }}"
   tasks:
     - name: Validate required Caddy proxy settings
       ansible.builtin.assert:
@@ -97,6 +106,90 @@
       when: >-
         turn_enabled | default(false) | bool
         and ((turn_validation.rc if turn_validation is defined else 1) | default(1)) != 0
+      tags: validate
+
+    - name: List local site entries for tproxy collision checks
+      ansible.builtin.find:
+        paths: "{{ repo_root }}/site"
+        recurse: false
+        file_type: any
+        hidden: true
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: tproxy_site_entries
+      changed_when: false
+      when: tproxy_enabled_effective | bool
+      tags: validate
+
+    - name: Validate optional tproxy settings
+      ansible.builtin.assert:
+        that:
+          - tproxy_base_path is defined
+          - tproxy_base_path is string
+          - tproxy_base_path | length > 0
+          - tproxy_base_path | length <= 128
+          - tproxy_base_path is match('^[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)*$')
+          - (tproxy_base_path.split('/') | first | lower) not in (tproxy_site_entries.files | map(attribute='path') | map('ansible.builtin.basename') | map('lower') | list)
+          - tproxy_public_ip is defined
+          - tproxy_public_ip is string
+          - tproxy_public_ip | length > 0
+        fail_msg: >-
+          Set valid tproxy_base_path (canonical /-separated path segments, not
+          colliding with any case-insensitive top-level directory or file in
+          site/) and tproxy_public_ip in Vault/local host_vars before enabling
+          tproxy.
+        quiet: true
+      when: tproxy_enabled_effective | bool
+      tags: validate
+
+    - name: Validate tproxy secret and token key
+      ansible.builtin.assert:
+        that:
+          - tproxy_secret is defined
+          - (tproxy_secret | default('') | string) is match('^([0-9a-f]{32}|dd[0-9a-f]{32})$')
+          - not ((tproxy_secret | default('') | string) is search('00000000|ffffffff|0123456789abcdef|deadbeef|placeholder|example|change-me'))
+          - tproxy_token_key_b64 is defined
+          - tproxy_token_key_b64 is string
+          - tproxy_token_key_b64 is match('^[A-Za-z0-9+/]{43}=$')
+          - not (tproxy_token_key_b64 | lower is search('placeholder|example|change-me|changeme|replace'))
+        fail_msg: >-
+          Set valid tproxy_secret (32 lowercase hex, optionally dd-prefixed, not
+          a placeholder) and tproxy_token_key_b64 (operator-vault base64 of
+          exactly 32 bytes) in Vault/local host_vars before enabling tproxy.
+        quiet: true
+      no_log: true
+      when: tproxy_enabled_effective | bool
+      tags: validate
+
+    - name: Validate tproxy public IPv4 with lib.sh
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          . {{ (tproxy_build_src_dir ~ '/lib.sh') | quote }}
+          validate_public_ipv4 "$TPROXY_PUBLIC_IP"
+        executable: /bin/sh
+      environment:
+        TPROXY_PUBLIC_IP: "{{ tproxy_public_ip }}"
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: tproxy_ip_validation
+      failed_when: false
+      changed_when: false
+      no_log: true
+      when: tproxy_enabled_effective | bool
+      tags: validate
+
+    - name: Fail when tproxy public IPv4 is invalid
+      ansible.builtin.fail:
+        msg: >-
+          {{ (tproxy_ip_validation | default({}, true)).get('stderr', '').splitlines()
+             | select('match', '^tproxy: ') | list | first
+             | default('tproxy_public_ip is invalid; set a public unicast IPv4 address for this host.', true) }}
+      when: >-
+        tproxy_enabled_effective | bool
+        and ((tproxy_ip_validation.rc if tproxy_ip_validation is defined else 1) | default(1)) != 0
       tags: validate
 
     - name: Install Docker Engine and Compose
@@ -264,12 +357,291 @@
       no_log: true
       diff: false
 
+    - name: Check for managed tproxy artifacts
+      ansible.builtin.stat:
+        path: "{{ item }}"
+      loop:
+        - "{{ tproxy_managed_marker }}"
+        - "{{ tproxy_compose_override }}"
+      register: tproxy_managed_stats
+      when: not tproxy_enabled_effective | bool
+
+    - name: Record whether tproxy is managed on this host
+      ansible.builtin.set_fact:
+        tproxy_managed_here: "{{ tproxy_managed_stats.results[0].stat.exists or tproxy_managed_stats.results[1].stat.exists }}"
+      when: not tproxy_enabled_effective | bool
+
+    - name: Remove managed tproxy sidecar containers by compose labels
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          ids="$(
+            for svc in tproxy-server mtproxy; do
+              docker ps -aq \
+                --filter "label=com.docker.compose.project=caddy-proxy" \
+                --filter "label=com.docker.compose.service=$svc"
+            done | sort -u
+          )"
+          if [ -n "$ids" ]; then
+            # shellcheck disable=SC2086
+            docker rm -f $ids >/dev/null
+            echo removed
+          fi
+        executable: /bin/sh
+      register: tproxy_container_cleanup
+      changed_when: "(tproxy_container_cleanup.stdout | default('') | trim) == 'removed'"
+      when:
+        - not tproxy_enabled_effective | bool
+        - tproxy_managed_here | default(false) | bool
+        - not ansible_check_mode
+
+    - name: Remove managed opt-in tproxy artifacts
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ tproxy_managed_marker }}"
+        - "{{ tproxy_compose_override }}"
+        - "{{ tproxy_caddy_snippet }}"
+        - "{{ tproxy_dir }}"
+      register: tproxy_file_cleanup
+      when:
+        - not tproxy_enabled_effective | bool
+        - tproxy_managed_here | default(false) | bool
+
+    - name: Manage optional tproxy service
+      when: tproxy_enabled_effective | bool
+      block:
+        - name: Ensure tproxy project directories exist
+          ansible.builtin.file:
+            path: "{{ item.path }}"
+            state: directory
+            owner: "{{ item.owner }}"
+            group: "{{ item.group }}"
+            mode: "{{ item.mode }}"
+          loop:
+            - { path: "{{ tproxy_dir }}", owner: root, group: root, mode: "0700" }
+            - { path: "{{ tproxy_runtime_dir }}", owner: root, group: root, mode: "0700" }
+            - { path: "{{ tproxy_routes_dir }}", owner: "10002", group: "10002", mode: "0700" }
+
+        - name: Mark tproxy as managed on this host
+          ansible.builtin.copy:
+            content: "managed by ansible/playbook.yml\n"
+            dest: "{{ tproxy_managed_marker }}"
+            owner: root
+            group: root
+            mode: "0600"
+
+        - name: Copy tproxy compose overlay
+          ansible.builtin.copy:
+            src: "{{ tproxy_src_dir }}/docker-compose.tproxy.yml"
+            dest: "{{ tproxy_compose_override }}"
+            owner: root
+            group: root
+            mode: "0644"
+          register: tproxy_override_result
+
+        - name: Render tproxy relay config
+          ansible.builtin.template:
+            src: templates/tproxy_config.json.j2
+            dest: "{{ tproxy_runtime_dir }}/config.json"
+            owner: "10001"
+            group: "10001"
+            mode: "0400"
+          register: tproxy_config_result
+          no_log: true
+          diff: false
+
+        - name: Render tproxy private profiles
+          ansible.builtin.template:
+            src: templates/tproxy_profiles.json.j2
+            dest: "{{ tproxy_runtime_dir }}/profiles.json"
+            owner: "10001"
+            group: "10001"
+            mode: "0400"
+          register: tproxy_profiles_result
+          no_log: true
+          diff: false
+
+        - name: Render MTProxy backend secret
+          ansible.builtin.template:
+            src: templates/mtproxy_secret.j2
+            dest: "{{ tproxy_runtime_dir }}/mtproxy_secret"
+            owner: "10002"
+            group: "10002"
+            mode: "0400"
+          register: tproxy_mtproxy_secret_result
+          no_log: true
+          diff: false
+
+        - name: Render tproxy sidecar environment
+          ansible.builtin.template:
+            src: templates/tproxy_env.j2
+            dest: "{{ tproxy_runtime_dir }}/mtproxy.env"
+            owner: root
+            group: root
+            mode: "0600"
+          register: tproxy_env_result
+          no_log: true
+          diff: false
+
+        - name: Provision persistent 32-byte tproxy token key
+          ansible.builtin.shell:
+            cmd: |
+              set -eu
+              umask 077
+              dest={{ (tproxy_runtime_dir ~ '/token.key') | quote }}
+              tmp="$(mktemp "${dest}.XXXXXX")"
+              trap 'rm -f "$tmp"' EXIT
+              python3 -c 'import base64, sys; data = base64.b64decode(sys.stdin.read().strip(), validate=True); sys.exit("token key must decode to exactly 32 bytes") if len(data) != 32 else sys.stdout.buffer.write(data)' > "$tmp"
+              [ "$(wc -c < "$tmp")" -eq 32 ] || { echo 'tproxy: token key must decode to exactly 32 bytes' >&2; exit 1; }
+              if [ -f "$dest" ] && [ ! -L "$dest" ] && cmp -s "$tmp" "$dest"; then
+                rm -f "$tmp"
+                trap - EXIT
+                chown 10001:10001 "$dest"
+                chmod 0400 "$dest"
+                echo unchanged
+              else
+                chown 10001:10001 "$tmp"
+                chmod 0400 "$tmp"
+                mv -f "$tmp" "$dest"
+                trap - EXIT
+                echo changed
+              fi
+            executable: /bin/sh
+            stdin: "{{ tproxy_token_key_b64 | string }}"
+          register: tproxy_token_result
+          changed_when: "(tproxy_token_result.stdout | default('') | trim) == 'changed'"
+          no_log: true
+          when: not ansible_check_mode
+
+        - name: Render opt-in tproxy Caddy route snippet
+          ansible.builtin.template:
+            src: templates/tproxy_caddy.j2
+            dest: "{{ tproxy_caddy_snippet }}"
+            owner: root
+            group: root
+            mode: "0644"
+          register: tproxy_caddy_result
+
+    - name: Record tproxy change flags
+      ansible.builtin.set_fact:
+        tproxy_caddy_changed: >-
+          {{ (tproxy_file_cleanup | default({})).get('changed', false)
+             or (tproxy_caddy_result | default({})).get('changed', false) }}
+        tproxy_service_changed: >-
+          {{ (tproxy_override_result | default({})).get('changed', false)
+             or (tproxy_config_result | default({})).get('changed', false)
+             or (tproxy_profiles_result | default({})).get('changed', false)
+             or (tproxy_mtproxy_secret_result | default({})).get('changed', false)
+             or (tproxy_env_result | default({})).get('changed', false)
+             or (tproxy_token_result | default({})).get('changed', false) }}
+
     - name: Start Caddy
       ansible.builtin.command:
-        argv: "{{ ['docker', 'compose', 'up', '-d', '--pull', 'always'] + (['--force-recreate'] if (caddy_assets is changed or caddy_env is changed) else []) }}"
+        argv: "{{ ['docker', 'compose', 'up', '-d', '--pull', 'always'] + (['--force-recreate'] if (caddy_assets is changed or caddy_env is changed or (tproxy_caddy_changed | default(false) | bool)) else []) }}"
       args:
         chdir: "{{ caddy_project_dir }}"
-      when: not ansible_check_mode
+      when:
+        - not ansible_check_mode
+        - not tproxy_enabled_effective | bool
+
+    - name: Record current Caddy container id before reconciliation
+      ansible.builtin.command:
+        argv: [docker, compose, -f, docker-compose.yml, -f, docker-compose.tproxy.yml, ps, -q, caddy]
+      args:
+        chdir: "{{ caddy_project_dir }}"
+      register: tproxy_caddy_before
+      changed_when: false
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - tproxy_enabled_effective | bool
+
+    - name: Pull Caddy and tproxy images for opt-in tproxy overlay
+      ansible.builtin.command:
+        argv: [docker, compose, -f, docker-compose.yml, -f, docker-compose.tproxy.yml, pull, caddy, tproxy-server, mtproxy]
+      args:
+        chdir: "{{ caddy_project_dir }}"
+      when:
+        - not ansible_check_mode
+        - tproxy_enabled_effective | bool
+
+    - name: Start Caddy with opt-in tproxy route
+      ansible.builtin.command:
+        argv: >-
+          {{ ['docker', 'compose', '-f', 'docker-compose.yml', '-f', 'docker-compose.tproxy.yml',
+              'up', '-d', '--pull', 'never', '--no-deps']
+             + (['--force-recreate'] if (caddy_assets is changed or caddy_env is changed or (tproxy_caddy_changed | default(false) | bool)) else [])
+             + ['caddy'] }}
+      args:
+        chdir: "{{ caddy_project_dir }}"
+      when:
+        - not ansible_check_mode
+        - tproxy_enabled_effective | bool
+
+    - name: Record current Caddy container id after reconciliation
+      ansible.builtin.command:
+        argv: [docker, compose, -f, docker-compose.yml, -f, docker-compose.tproxy.yml, ps, -q, caddy]
+      args:
+        chdir: "{{ caddy_project_dir }}"
+      register: tproxy_caddy_after
+      changed_when: false
+      failed_when: false
+      when:
+        - not ansible_check_mode
+        - tproxy_enabled_effective | bool
+
+    - name: Detect whether Caddy was recreated
+      ansible.builtin.set_fact:
+        tproxy_caddy_recreated: >-
+          {{ (tproxy_caddy_before.stdout | default('') | trim)
+             != (tproxy_caddy_after.stdout | default('') | trim) }}
+      when:
+        - not ansible_check_mode
+        - tproxy_enabled_effective | bool
+
+    - name: Start opt-in tproxy services
+      ansible.builtin.command:
+        argv: >-
+          {{ ['docker', 'compose', '-f', 'docker-compose.yml', '-f', 'docker-compose.tproxy.yml',
+              'up', '-d', '--pull', 'never', '--no-deps']
+             + (['--force-recreate'] if ((tproxy_service_changed | default(false) | bool) or (tproxy_caddy_recreated | default(false) | bool)) else [])
+             + ['tproxy-server', 'mtproxy'] }}
+      args:
+        chdir: "{{ caddy_project_dir }}"
+      when:
+        - not ansible_check_mode
+        - tproxy_enabled_effective | bool
+
+    - name: Wait for tproxy readiness and health
+      ansible.builtin.command:
+        argv:
+          - docker
+          - compose
+          - -f
+          - docker-compose.yml
+          - -f
+          - docker-compose.tproxy.yml
+          - exec
+          - -T
+          - tproxy-server
+          - /bin/sh
+          - -c
+          - >-
+            curl -fsS -o /dev/null http://127.0.0.1:8081/healthz &&
+            curl -fsS -o /dev/null http://127.0.0.1:8081/readyz &&
+            curl -fsS -o /dev/null http://127.0.0.1:8888/stats
+      args:
+        chdir: "{{ caddy_project_dir }}"
+      register: tproxy_readiness
+      until: tproxy_readiness.rc == 0
+      retries: 30
+      delay: 1
+      changed_when: false
+      when:
+        - not ansible_check_mode
+        - tproxy_enabled_effective | bool
 
     - name: Manage optional TURN service
       when: turn_enabled | default(false) | bool

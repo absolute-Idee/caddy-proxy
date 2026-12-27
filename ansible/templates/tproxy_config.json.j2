@@ -1,0 +1,11 @@
+{
+  "public_hostname": "{{ proxy_domain | string }}",
+  "base_path": "{{ tproxy_base_path | string }}",
+  "listen": "127.0.0.1:8080",
+  "admin_listen": "127.0.0.1:8081",
+  "public_dir": "/srv/site",
+  "static_routes": "exact",
+  "token_key_file": "/etc/tproxy-server/token.key",
+  "profiles_file": "/etc/tproxy-server/profiles.json",
+  "enable_pprof": false
+}

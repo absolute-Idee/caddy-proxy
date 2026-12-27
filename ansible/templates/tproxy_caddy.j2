@@ -1,0 +1,10 @@
+# Managed by ansible/playbook.yml; opt-in tproxy route. Keeps the prefix.
+@tproxy {
+	host {$DOMAIN}
+	path /{{ tproxy_base_path | string }}/*
+}
+reverse_proxy @tproxy 127.0.0.1:8080 {
+	transport http {
+		response_header_timeout 40s
+	}
+}

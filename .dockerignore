@@ -6,6 +6,8 @@ turn/credentials*
 turn/.env
 turn/standalone/.env
 turn/standalone/credentials*
+tproxy/runtime/
+/tproxy.caddy
 *.key
 *.pem
 *.crt

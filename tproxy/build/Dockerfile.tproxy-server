@@ -1,0 +1,33 @@
+# Pinned build of the hosted Telegram WEB proxy relay (tproxy-server).
+FROM golang:1.26.5-bookworm AS build
+
+ARG TPROXY_SERVER_COMMIT=c8adb8b7c6b7fc46c12ae3acb68be9070c26a8e8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates git \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+RUN git clone https://github.com/telegramdesktop/tproxy-server.git . \
+ && git checkout --detach "${TPROXY_SERVER_COMMIT}" \
+ && test "$(git rev-parse HEAD)" = "${TPROXY_SERVER_COMMIT}"
+
+RUN go mod download \
+ && go test ./... \
+ && CGO_ENABLED=0 go build -trimpath -ldflags='-s -w' -o /out/tproxy-server ./cmd/tproxy-server
+
+FROM debian:12-slim
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl \
+ && rm -rf /var/lib/apt/lists/* \
+ && groupadd --gid 10001 tproxy \
+ && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tproxy \
+ && install -d -o 10001 -g 10001 -m 0700 /etc/tproxy-server
+
+COPY --from=build /out/tproxy-server /usr/local/bin/tproxy-server
+
+USER 10001:10001
+STOPSIGNAL SIGTERM
+
+ENTRYPOINT ["/usr/local/bin/tproxy-server", "-config", "/etc/tproxy-server/config.json"]
